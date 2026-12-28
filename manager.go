@@ -1,9 +1,18 @@
 package bysto
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
+)
+
+// Record states. lens tells empty and data values apart.
+const (
+	stateNotSet uint8 = iota
+	stateNil
+	stateValue // empty or data
 )
 
 type Manager struct {
@@ -13,7 +22,8 @@ type Manager struct {
 	sectionId []uint32
 	offsets   []uint32
 	lens      []uint32
-	refs      []int // number of active records referencing each section, indexed by section ID
+	state     []uint8 // never reallocated, so its length can be read without a lock
+	refs      []int   // number of active records referencing each section, indexed by section ID
 
 	storage          *storage
 	rebuildThreshold float64 // storage usage percentage that triggers a rebuild
@@ -24,6 +34,7 @@ func NewStorageManager(cfg Config) *Manager {
 		sectionId: make([]uint32, cfg.RecordsCount),
 		offsets:   make([]uint32, cfg.RecordsCount),
 		lens:      make([]uint32, cfg.RecordsCount),
+		state:     make([]uint8, cfg.RecordsCount),
 		refs:      make([]int, 0, cfg.StorageSectionCount),
 
 		storage:          newStorage(cfg.StorageSectionCount, cfg.StorageSectionSize),
@@ -31,12 +42,21 @@ func NewStorageManager(cfg Config) *Manager {
 	}
 }
 
+// Get returns a copy of the record's value. A record set to nil returns nil, and a
+// record set to an empty slice returns an empty, non-nil slice. Reading a record
+// that was never set returns ErrNotSet.
 func (m *Manager) Get(index int) ([]byte, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
-	if index < 0 || index >= len(m.lens) {
+	if index < 0 || index >= len(m.state) {
 		return nil, fmt.Errorf("record %d: %w", index, ErrOutOfBounds)
+	}
+	switch m.state[index] {
+	case stateNotSet:
+		return nil, fmt.Errorf("record %d: %w", index, ErrNotSet)
+	case stateNil:
+		return nil, nil
 	}
 	return m.storage.getCopy(int(m.sectionId[index]), int(m.offsets[index]), int(m.lens[index]))
 }
@@ -44,8 +64,11 @@ func (m *Manager) Get(index int) ([]byte, error) {
 // Set stores data as a new entry in storage and points the record at it.
 // When storage is full, it rebuilds to free unreferenced data and retries; if that
 // does not free enough room, it rebuilds with 50% more sections.
+//
+// nil and empty data are accepted and take no storage bytes. Get returns nil for
+// a record set to nil and an empty slice for a record set to an empty slice.
 func (m *Manager) Set(index int, data []byte) error {
-	if index < 0 || index >= len(m.lens) {
+	if index < 0 || index >= len(m.state) {
 		return fmt.Errorf("record %d: %w", index, ErrOutOfBounds)
 	}
 
@@ -87,6 +110,11 @@ func (m *Manager) write(index int, data []byte) (bool, error) {
 
 	oldSid, oldLen := m.sectionId[index], m.lens[index]
 	m.sectionId[index], m.offsets[index], m.lens[index] = sid, offset, length
+	if data == nil {
+		m.state[index] = stateNil
+	} else {
+		m.state[index] = stateValue
+	}
 	if length > 0 {
 		m.refs = incRef(m.refs, sid)
 	}
@@ -110,8 +138,10 @@ func (m *Manager) compact() error {
 }
 
 // rebuild copies all active records into a new storage with sectionCount sections,
-// packed contiguously from the beginning. The caller must hold writeMu. Readers keep
-// using the current storage during the copy and are only blocked for the final swap.
+// packed contiguously from the beginning. Records are copied in their current storage
+// order, so the copy never needs more sections than are in use now. The caller must
+// hold writeMu. Readers keep using the current storage during the copy and are only
+// blocked for the final swap.
 func (m *Manager) rebuild(sectionCount int) error {
 	next := newStorage(sectionCount, m.storage.size)
 	n := len(m.lens)
@@ -120,10 +150,7 @@ func (m *Manager) rebuild(sectionCount int) error {
 	lens := make([]uint32, n)
 	var refs []int
 
-	for i := 0; i < n; i++ {
-		if m.lens[i] == 0 {
-			continue
-		}
+	for _, i := range m.storageOrder() {
 		data, err := m.storage.getRefData(int(m.sectionId[i]), int(m.offsets[i]), int(m.lens[i]))
 		if err != nil {
 			return fmt.Errorf("rebuild record %d: %w", i, err)
@@ -144,6 +171,24 @@ func (m *Manager) rebuild(sectionCount int) error {
 	m.lens = lens
 	m.refs = refs
 	return nil
+}
+
+// storageOrder returns the indexes of the records that hold bytes, sorted by the
+// position of those bytes in storage. The caller must hold writeMu.
+func (m *Manager) storageOrder() []uint32 {
+	order := make([]uint32, 0, len(m.lens))
+	for i, l := range m.lens {
+		if l > 0 {
+			order = append(order, uint32(i))
+		}
+	}
+	slices.SortFunc(order, func(a, b uint32) int {
+		return cmp.Or(
+			cmp.Compare(m.sectionId[a], m.sectionId[b]),
+			cmp.Compare(m.offsets[a], m.offsets[b]),
+		)
+	})
+	return order
 }
 
 // grownSectionCount returns the section count 50% above n, rounded up.

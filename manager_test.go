@@ -54,12 +54,13 @@ func TestManagerRoundTripRandomPayloads(t *testing.T) {
 	}
 }
 
-func TestManagerGetUnsetRecordIsEmpty(t *testing.T) {
+// Reading a never-set record returns ErrNotSet.
+func TestManagerGetUnsetRecordReturnsErrNotSet(t *testing.T) {
 	m := newTestManager(1, 1, 16, 100)
 
 	got, err := m.Get(0)
-	require.NoError(t, err)
-	assert.Empty(t, got)
+	require.ErrorIs(t, err, ErrNotSet)
+	assert.Nil(t, got)
 }
 
 func TestManagerOutOfBounds(t *testing.T) {
@@ -214,6 +215,35 @@ func TestManagerGrowsWhenLiveDataExceedsThreshold(t *testing.T) {
 	got1, err := m.Get(1)
 	require.NoError(t, err)
 	assert.Equal(t, second, got1)
+}
+
+// Packing these records in index order would need one section more than packing them
+// in the order they were written.
+func TestManagerRebuildKeepsStorageOrder(t *testing.T) {
+	m := newTestManager(9, 5, 10, 1000)
+	long := bytes.Repeat([]byte("a"), 6)
+	short := bytes.Repeat([]byte("b"), 4)
+
+	require.NoError(t, m.Set(8, bytes.Repeat([]byte("c"), 10)))
+	for i := 0; i < 4; i++ {
+		require.NoError(t, m.Set(i, long))
+		require.NoError(t, m.Set(4+i, short))
+	}
+	require.Equal(t, 5, m.storage.maxSections)
+
+	// Releasing record 8 orphans its section and triggers a compaction.
+	require.NoError(t, m.Set(8, nil))
+
+	assert.Equal(t, 5, m.storage.maxSections)
+	assert.Len(t, m.storage.sections, 4)
+	for i := 0; i < 4; i++ {
+		got, err := m.Get(i)
+		require.NoError(t, err)
+		assert.Equal(t, long, got)
+		got, err = m.Get(4 + i)
+		require.NoError(t, err)
+		assert.Equal(t, short, got)
+	}
 }
 
 func TestGrownSectionCount(t *testing.T) {

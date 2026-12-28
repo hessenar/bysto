@@ -10,6 +10,7 @@ var (
 	ErrOutOfBounds  = errors.New("out of bounds")
 	ErrDataTooLarge = errors.New("data exceeds section size")
 	ErrStorageFull  = errors.New("storage full")
+	ErrNotSet       = errors.New("record not set")
 )
 
 type storage struct {
