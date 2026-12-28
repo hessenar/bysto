@@ -7,12 +7,12 @@ Go package that stores a fixed number of byte records in append-only storage sec
 The package has two components:
 
 - **`Storage`** keeps data in a list of fixed-size sections (`[][]byte`), up to a limit of `StorageSectionCount` sections. `Append` writes new bytes at the end of the last section and opens a new section when the current one cannot fit the data. It returns the `sectionId`, `offset` and `len` of the written data. Data larger than a section is rejected with `ErrDataTooLarge`. When a new section is needed but the limit is reached, it returns `ErrStorageFull`.
-- **`Manager`** owns the records. Each record `i` is described by three arrays: `sectionId[i]`, `offsets[i]` and `lens[i]`. A record with `len == 0` is empty (inactive). The manager also counts, per section, how many records reference it (`refs`).
+- **`Manager`** owns the records. Each record `i` is described by four arrays: `sectionId[i]`, `offsets[i]`, `lens[i]` and `state[i]`. The state is one byte: never set, `nil`, or value (empty or data, told apart by `len`). A record exists once a `Set` has succeeded for it. A record with `len == 0` stores no bytes. The manager also counts, per section, how many records reference it (`refs`).
 
 ### Write path (`Set`)
 
 1. The data is appended to `Storage`.
-2. The record's `sectionId`, `offset` and `len` are updated to point at the new data.
+2. The record's `sectionId`, `offset` and `len` are updated to point at the new data, and its `state` is updated to match the input.
 3. The reference counts are updated: the new section gains a reference, and the previous section loses one.
 4. If the write failed because storage is full, the manager rebuilds with the current section count to free unreferenced data, then retries the write. If storage is still full, it rebuilds with 50% more sections and retries again.
 5. A compaction runs if either condition holds:
@@ -20,9 +20,11 @@ The package has two components:
    - storage usage reached `RebuildThreshold` percent of its nominal capacity (`StorageSectionCount * StorageSectionSize`).
 6. If usage is still at or above `RebuildThreshold` after a compaction, the live data cannot be reduced enough, so the manager rebuilds with 50% more sections.
 
+`Set` accepts `nil` and empty input. Neither takes storage bytes nor gains a section reference; replacing data with either releases the old reference.
+
 ### Rebuild
 
-A rebuild creates a new `Storage` with the chosen number of sections and copies every active record into it, packed contiguously from the beginning. Each record's `sectionId`, `offset` and `len` are updated to the new location, and the reference counts are recomputed. Old sections are then discarded.
+A rebuild creates a new `Storage` with the chosen number of sections and copies every active record into it, packed contiguously from the beginning. Records are copied in the order their bytes currently lie in storage, so a rebuild never needs more sections than are already in use. Each record's `sectionId`, `offset` and `len` are updated to the new location, and the reference counts are recomputed. Record states are not changed. Old sections are then discarded.
 
 The section count grows by 50%, rounded up (1 → 2, 2 → 3, 8 → 12).
 
@@ -33,7 +35,19 @@ Locking:
 
 ### Read path (`Get`)
 
-`Get` returns a copy of the record's bytes. Reading an index that was never set returns an empty slice. Indexes outside `[0, Records)` return `ErrOutOfBounds`.
+`Get` returns the value that was last set:
+
+| Record | `Get` returns | Counted in `Stats().Entries` |
+|---|---|---|
+| set to `nil` | `nil`, no error | yes |
+| set to an empty slice | empty, non-`nil` slice, no error | yes |
+| set to data | copy of the data, no error | yes |
+| never set | `nil`, `ErrNotSet` | no |
+| index outside `[0, Records)` | `nil`, `ErrOutOfBounds` | no |
+
+`nil` input is accepted and returns `nil`, empty input returns an empty slice, and reading a never-set record returns `ErrNotSet`. Errors are wrapped with the record index, so check them with `errors.Is`.
+
+`Stats().MinLen` covers every existing record, so it is 0 if any record is `nil` or empty. `MinLen` and `MaxLen` are also 0 when no record exists.
 
 ## Config
 
